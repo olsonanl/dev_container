@@ -218,6 +218,25 @@ indistinguishable from a bad password.
     wrapper) has no identity, and a child process **inherits** the parent's —
     except where the child is itself a wrapper, which re-exports and so wins
     (`p3-login` invoked from a p3_cli tool correctly says `bvbrc-auth-perl`).
+  - **Measured coverage in a real container (2026-10-22, `ubuntu-alpha-3`, the
+    first image built after the nine PRs merged): 139 of 158 `bin/p3-*`
+    wrappers declare a product** — 136 `bvbrc-cli-perl`, 3 `bvbrc-auth-perl`.
+    The 19 that do not fall back to `bvbrc-client-perl`, which still satisfies
+    the `bvbrc-` allowlist, so this is lost granularity and **not** an access
+    problem. Two reasons they miss, both structural:
+    - **The `p3-*` namespace is not p3_cli.** 11 of the 19 are **Workspace**
+      tools, including `p3-ls`, `p3-cp`, `p3-cat`, `p3-du`, `p3-rm`; 2 are
+      app_service (`p3-job-status`, `p3-qstat`), and one each from
+      homology_service, bvbrc_solr_proxy, sars2_assembly. Workspace#105 fixed
+      only the *Shock* agents via `new_ua()` and never added
+      `P3_CLIENT_PRODUCT` to that Makefile. Reaching 152/158 is a one-line
+      Makefile change in each of those modules.
+    - **The seam is Perl-only by construction.** `wrap_perl.sh` bakes
+      `WRAP_VARIABLES`; `wrap_python3.sh` and the node wrapper do not
+      participate at all, so `p3-sra`, `p3-fqutils` (python3) and `p3-mauve`
+      (node) cannot get an identity this way and their HTTP clients are
+      outside `P3ClientUA` entirely. See the Python note below — this is the
+      bigger exposure of the two.
   - **The version is deliberately absent from the source tree** — stamping is a
     release-tooling job, mirroring the Go SDK's `-ldflags -X …version.Version`.
     `make P3_CLI_VERSION=1.2.3` → `bvbrc-cli-perl/1.2.3`,
@@ -282,16 +301,43 @@ indistinguishable from a bad password.
   **`p3.theseed.org` is not behind Cloudflare at all** (direct A record,
   `Server: nginx`, no `cf-ray`), so Workspace/AppService JSONRPC traffic never
   meets this rule.
-- **The nine PRs doing the `bvbrc-*` migration** (all open, 2026-10-19;
-  `p3_auth` and `p3_seedtk` must land together and first, the rest are
-  order-independent):
+- **`Python-urllib` is blocked harder than `libwww-perl`, including on the
+  default endpoint — this is a live breakage, not migration runway**
+  (measured 2026-10-22). Status by agent on `/api/genome/?limit(1)`:
+
+  | agent | `www.patricbrc.org/api` | `www.bv-brc.org/api` |
+  |---|---|---|
+  | `libwww-perl/6.67` | 403 | **200** |
+  | `python-requests/2.31.0` | 200 | 200 |
+  | **`Python-urllib/3.11`** | **403** | **403** |
+  | `bvbrc-client-perl` | 200 | 200 |
+
+  `www.bv-brc.org/api` is `P3DataAPI`'s *default* url and the one zone
+  `libwww-perl` still gets through, so **any BV-BRC Python tool using
+  `urllib.request` with its default agent is already failing today** with a
+  403 `error code: 1010` (`text/plain`, the third wire form). The match is on
+  the literal string: `Python-urllib` with or without a version → 403, bare
+  `urllib` → 200, `bvbrc-sra-python` → 200. `requests` is unblocked **for
+  now**, and would fail the day the rule becomes the agreed allowlist.
+  The Perl and Go sweeps did not touch Python at all; `wrap_python3.sh` has no
+  `WRAP_VARIABLES` seam, so there is no env-var fix equivalent to the Perl one.
+- **The nine PRs doing the `bvbrc-*` migration — all nine merged 2026-10-21**,
+  in the required order (`p3_auth#9` 21:15:07, `p3_seedtk#1` 21:15:49, then the
+  rest within five minutes):
   BV-BRC/p3_auth#9 (`set_product`, precedence, fallback) ·
   BV-BRC/p3_seedtk#1 (deployment default) · BV-BRC/p3_cli#24 ·
   BV-BRC/app_service#40 · BV-BRC/Workspace#105 · TheSEED/typecomp#5 ·
   TheSEED/seed_core#2 · BV-BRC/p3_minhash#13 · TheSEED/genome_annotation#35.
-  Known gap left out on purpose: `sra_cache_service`'s tracked
-  `SRACacheClient.pm` — pre-deployment, with three unmerged branches in flight,
-  so it belongs to that module's Phase 10.
+  **Verified in a built container** (`ubuntu-alpha-3`, 2026-10-22):
+  `$FIG_Config::p3_data_api_user_agent` = `bvbrc-client-perl`,
+  `P3ClientUA::user_agent_string()` = `bvbrc-client-perl` bare and
+  `bvbrc-cli-perl` with a product — i.e. **p3_auth#9's new precedence works**,
+  the product now beating FIG_Config where the old order would have made
+  `set_product` dead code. This closes the "fixing only `P3ClientUA` changes
+  nothing in production while every test still passes" gap noted above.
+  Known gaps left: `sra_cache_service`'s tracked `SRACacheClient.pm`
+  (pre-deployment, Phase 10), the 19 wrappers without a product identity, and
+  **all of Python** — see the two bullets above.
 - **Generated JSONRPC clients were a second, separate source of the leak.**
   All three typecomp templates emitted a non-conforming agent: `p3_client_stub.tt`
   built a bare UA *and* overwrote the agent with `"<Package> UserAgent"`,
@@ -1224,23 +1270,28 @@ gh run list --repo BV-BRC/BV-BRC-Go-SDK --workflow release.yml --limit 3
 ```
 
 - **Tag BV-BRC, not the fork** (changed 2026-08-18; the fork's workflow is
-  disabled — see the intro above). Newest release is **v2.0.17**
-  (2026-10-20, `8c63aca` — the `/v2` module rename plus the two
-  `sra_cache_service` prerequisites; **the first release installable with
-  `go get`/`go install`**); next is **v2.0.18**. Before it: v2.0.16
-  (2026-09-02), v2.0.15 (2026-08-19, `0e377f3`, the `rast-*` port — first
-  release with all 138 tools), v2.0.14 (2026-08-18, `--version`/`--debug-http`)
-  and v2.0.13 (2026-08-13, the last one cut from the fork).
-  **v2.0.17 ships 13 assets, not 16** — the three `.sif`s are missing (see the
-  Apptainer breakage below). Everything else is complete: release promoted out
-  of prerelease, and conda published 2.0.17 for all four platforms.
+  disabled — see the intro above). Newest release is **v2.0.18**
+  (2026-10-22, `f418c96` — the `p3-get-feature-subsystems` core fix plus the
+  Apptainer runner pin); next is **v2.0.19**. Before it: v2.0.17 (2026-10-20,
+  `8c63aca` — the `/v2` module rename plus the two `sra_cache_service`
+  prerequisites; **the first release installable with `go get`/`go install`**),
+  v2.0.16 (2026-09-02), v2.0.15 (2026-08-19, `0e377f3`, the `rast-*` port —
+  first release with all 138 tools), v2.0.14 (2026-08-18,
+  `--version`/`--debug-http`) and v2.0.13 (2026-08-13, the last one cut from
+  the fork).
+  **v2.0.18 is the first all-green run since v2.0.16** — 8/8 jobs `success`,
+  **16 assets** (the `.sif`s are back, see the Apptainer entry below), promoted
+  out of prerelease by hand, conda published 2.0.18 for all four platforms, and
+  a shipped binary verified reporting `bvbrc-cli-go/2.0.18` with 101 `p3-*` +
+  37 `rast-*`. By contrast **v2.0.17 shipped 13 assets, not 16.**
   **Check `gh release list` rather than this line** — it has been stale twice.
 - **The run's overall conclusion is `failure` even when the release is fine.**
   v2.0.17 finished `conclusion: failure` purely because the three Apptainer
   jobs failed; the other five job instances succeeded and the release,
-  archives, installers, `.deb`/`.rpm` and conda package are all good. So
+  archives, installers, `.deb`/`.rpm` and conda package were all good. So
   **`gh run list` showing a red ✗ is not evidence the release is broken** —
-  check which jobs failed before concluding anything.
+  check which jobs failed before concluding anything. (v2.0.18 is green
+  throughout, so the next red run is a real signal again.)
 - **Verify `main` actually has the work before tagging — "merged" can be a
   lie with stacked PRs.** A stack of PRs each based on the previous branch
   relies on GitHub retargeting each one to `main` as its base merges. If the
@@ -1295,12 +1346,13 @@ gh run list --repo BV-BRC/BV-BRC-Go-SDK --workflow release.yml --limit 3
   recipe's `source: url:` both read (they 404 against a draft). **A prerelease
   does serve downloads**, so conda and the archives work either way — what it
   costs you is the **`Latest` label**, which stays on the previous version.
-  - **Expect to flip it by hand.** v2.0.17 came out `isPrerelease: true,
-    isDraft: false` (2026-10-20) — i.e. `--prerelease` did exactly what it
-    says, and `gh release list` showed **v2.0.16 still labelled `Latest`**
-    until it was promoted. This corrects an earlier note here that generalised
-    from v2.0.13, which came out `isPrerelease: false` and needed no flip:
-    **v2.0.13 was the anomaly, not the rule.**
+  - **Expect to flip it by hand — this is now confirmed twice.** v2.0.17
+    (2026-10-20) and v2.0.18 (2026-10-22) both came out `isPrerelease: true,
+    isDraft: false`, i.e. `--prerelease` does exactly what it says, and
+    `gh release list` left the *previous* version labelled `Latest` until each
+    was promoted. Treat the flip as a required step of every release, not an
+    occasional one. This corrects an earlier note that generalised from
+    v2.0.13, which came out `isPrerelease: false`: **v2.0.13 was the anomaly.**
   - **`gh release edit` silently does nothing on this workstation** — same
     failure as `gh pr edit`. It exits 0, prints a bare `view`, and leaves the
     flag untouched. Promote through the API instead, and *verify*:
@@ -1418,23 +1470,26 @@ The `build-apptainer` matrix job in `release.yml` (needs: `release`) builds all
 three on a tag push and attaches `bvbrc-cli-<ver>-<distro>-amd64.sif` to the
 GitHub Release; Apptainer is installed via `eWaterCycle/setup-apptainer`.
 
-- **BROKEN as of 2026-10-20 — all three SIF jobs fail, and it is runner rot,
-  not anything in this repo.** `setup-apptainer@v2` installs the apptainer
-  **1.3.6** `.deb`, which `Depends: libfuse3-3 (>= 3.2.3)`; GitHub has rolled
-  `ubuntu-latest` to an image where that package is **not installable**, so
-  `apt-get install` exits 100 at the *Install Apptainer* step and both later
-  steps skip. Identical config (`runs-on: ubuntu-latest`) succeeded for
-  v2.0.16 on 2026-09-02 — nothing in the workflow changed, the image did.
-- **Consequence: a release now ships 13 assets, not 16** — the three `.sif`
-  files are simply absent. v2.0.17 is the first release missing them. The
-  other seven jobs are unaffected, so the release, archives, installers and
-  conda package are all fine; it is only the SIFs.
-- Fix is to stop tracking `latest`: pin that job to `runs-on: ubuntu-22.04`
-  (or bump `apptainer-version` to one whose `.deb` depends on a fuse3 package
-  the current image has). **A rerun of an old run will not pick the fix up** —
-  the workflow is read from the tagged commit, so the fix only takes effect
-  for the *next* tag; to backfill a release's SIFs, build them locally with
-  `build-apptainer.sh` and `gh release upload`.
+- **Was broken for exactly one release (v2.0.17); fixed in v2.0.18 by pinning
+  the runner. Do not put `ubuntu-latest` back.** `setup-apptainer@v2` installs
+  the apptainer **1.3.6** `.deb`, which `Depends: libfuse3-3 (>= 3.2.3)`;
+  GitHub rolled `ubuntu-latest` to an image where that package is **not
+  installable**, so `apt-get install` exited 100 at the *Install Apptainer*
+  step and both later steps skipped. Nothing in the workflow had changed — the
+  image did, which is why the identical config succeeded for v2.0.16 on
+  2026-09-02 and failed on 2026-10-20. That job is now
+  `runs-on: ubuntu-24.04` (PR
+  https://github.com/BV-BRC/BV-BRC-Go-SDK/pull/20); all three SIFs built
+  cleanly in v2.0.18.
+- **A rerun of an old run cannot pick such a fix up** — the workflow is read
+  from the **tagged commit**, so a workflow fix only takes effect for the
+  *next* tag. v2.0.17's missing SIFs were therefore unrecoverable by rerun;
+  backfilling a past release means building locally with
+  `build-apptainer.sh` and `gh release upload`. This is the general rule for
+  any `release.yml` change, not just this one.
+- **Asset count is the cheap check that a job family silently dropped out:**
+  16 is correct, 13 means the SIFs are missing. Worth running on every release
+  (`gh release view <tag> --json assets --jq '.assets|length'`).
 
 #### The `rast-*` family (genome_annotation port, 2026-08)
 

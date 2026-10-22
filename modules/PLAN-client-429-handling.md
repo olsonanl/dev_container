@@ -1,8 +1,10 @@
 # Plan: HTTP 429 handling in the BV-BRC clients
 
-**Status:** proposed, nothing implemented — **re-verified against the code 2026-10-21**
+**Status:** client work still **proposed, nothing implemented** (re-verified 2026-10-21).
+**§8 Phase 1 is DONE** — the alpha image exists and resolves to alpha, 2026-10-22.
 **Spec:** `BV-BRC/BV-BRC-API` `Docs/CLIENT-429.md` (2026-10-16, normative)
-**Date:** 2026-10-19 (status re-checked 2026-10-21)
+**Date:** 2026-10-19 · status re-checked 2026-10-21 · Phase 1 result and the
+429/503 split decision added 2026-10-22
 
 ---
 
@@ -31,6 +33,7 @@ Current state, measured:
 | **Perl framework** | Better placed: `classify_response` already calls 429 retryable and `retry_after_seconds` already parses both header spellings. But the **300 s budget silently defeats it** — `retry_request:869` stops when `elapsed + delay > max_elapsed`, so a `Retry-After: 600` produces **zero** retries. |
 | **Perl reporting** | `is_cloudflare_block` has no 429 exemption (its narrow twin `is_cloudflare_policy_block:617` does), so a shed user is told *"blocked by Cloudflare … the user agent presented was …"* — the 1010 message, which is actively misleading. `submit_query`'s custom `on_retry` is **silent on a terminal** while the solr path prints. |
 | **Perl CLI** | No HTTP flags at all on any of the 137 scripts. A failure surfaces as a raw `Failed: 429 Too Many Requests` with exit 255. |
+| **Python** | **Not in this plan's scope, and that is now a known hole** (2026-10-22). There is no Python equivalent of `P3ClientUA` — no shared agent, no classification, no retry policy. Separately, `Python-urllib` is **already 1010-blocked on `www.bv-brc.org/api`**, the default endpoint, which `libwww-perl` still passes; `requests` is unblocked today and fails under the agreed allowlist. `wrap_python3.sh` has no `WRAP_VARIABLES` seam, so the Perl env-var fix does not transfer. Scoping this is a prerequisite to claiming "the clients implement the contract". |
 
 ### Re-verified 2026-10-21 — still nothing implemented
 
@@ -182,8 +185,33 @@ This is the whole policy layer. **It must merge before any caller.** `p3_core` d
 `p3_auth`, never the reverse, and merging the caller first is what left `p3_core` master
 calling an undefined `retry_request` for three weeks (CLAUDE.md, p3_auth notes).
 
+> **Decision (2026-10-22): land 429 alone; move 503 across separately.**
+> Routing 429 and 503 to `SHED` in one change is the only part of §1 with a
+> behavioural delta against *today's* production, and the delta is carried entirely
+> by 503.
+>
+> 429 is a non-event pre-admission-control: prod never emits one, and
+> `classify_response:497` already retries it, so re-routing it to `SHED` changes
+> nothing observable. **503 is different — prod emits it now**, from Cloudflare, a
+> load balancer, or Solr's circuit breakers (it is both in `%cf_status` at `:145`
+> and retried at `:498`). Moving it to `SHED` takes a sustained-503 episode from
+> "fail this call at 300 s" to "escalate to the 300 s ceiling and hold until the
+> cumulative budget is spent" — and since `default_mode()` falls back to
+> `unattended`, that budget is **1 h** for any caller that has not explicitly
+> declared `service` mode. On pools of 5-6 workers with monit's 15 s probe, that is
+> precisely the failure §Decision 1 exists to prevent, arriving through 503 rather
+> than 429.
+>
+> So the safety of the coupled change rests entirely on §6's mode assignment being
+> right first time, with no live 429 to have exercised it. Splitting removes that
+> dependency: ship the full contract for the server that is coming, with a
+> provably zero delta against the server that is here, and move 503 once admission
+> control is live and the behaviour can be measured. Cost is one extra line in
+> `classify_response` and one follow-up PR.
+
 **New classification `SHED`.** `classify_response` returns it for **429 and 503** instead
-of `MAYBE_SENT`. This is additive and backward-compatible: every existing consumer tests
+of `MAYBE_SENT` (**but see the decision above: 429 first, 503 in a follow-up**). This is
+additive and backward-compatible: every existing consumer tests
 `$class eq NO_RETRY` (retries anything else) or `$class eq MAYBE_SENT` (the
 `idempotent_only` guard). A shed request never reached the backend, so it is *always* safe
 to replay — `idempotent_only` must **not** suppress it, and falling out of the
@@ -595,6 +623,43 @@ before touching any code.
 *Acceptance:* run `setup-build 1` in the new distrib and diff the generated
 `build-1/dev_container/deploy.cfg` against the production one. Exactly the data-api keys
 should differ, and all six of them should be present.
+
+> ### ✅ Phase 1 DONE — acceptance met 2026-10-22 (`ubuntu-alpha-3`)
+>
+> `deploy.cfg` differs from `bvbrc-ubuntu-image/build-214` by **17 lines, all six
+> data-api keys and nothing else**: `data_api_url` in `[p3_seedtk]`, `[app_service]`,
+> `[p3_app_shepherd]`, `[genome_report]`, `[bvbrc_solr_proxy]` plus
+> `binning_data_api_url` in `[app_service]`. The container was built
+> (`/vol/patric3/production/containers/ubuntu-alpha-3-build12-2.sif`, 40.5 GB) and
+> verified from inside: `$FIG_Config::p3_data_api_url = https://alpha.bv-brc.org/api`.
+> The template → `deploy.cfg` → `auto-deploy` → baked-constant chain is proven.
+>
+> **Three traps cost two wasted builds. All three fail silently; none errors.**
+>
+> 1. **`localize.cfg` is `key<TAB>value` — no `=`, no quotes.** The parser takes
+>    everything after the key verbatim. `data_api = "https://…"` yielded
+>    `data_api_url = = "https://…"` in the generated config, and the intermediate fix
+>    (quotes but no `=`) would have baked the quotes into the value. Only the bare
+>    tab-separated form is right; `distribs/sars-build/localize.cfg` is the reference.
+>    A malformed value generates cleanly and is caught only by reading the diff.
+> 2. **Step 1's cleanup must not delete `build-image.def.tt` or `perform-build.tt`.**
+>    `build-image.def.tt` matches a naive `rm build-*`, which is the likely way it
+>    went missing here.
+> 3. **A missing template is not an error — it is a wrong answer.** `build-image`
+>    uses `INCLUDE_PATH => ".:../p3-compute-image"`, so an absent template silently
+>    resolves to the *compute image's*, which generates a plausible `.def` for a
+>    different image: `From:` hardcoded to a CentOS 6 runtime instead of `{{base}}`,
+>    `%post` instead of `%post -c /bin/bash`, plus `pip_cache` and an `R/library`
+>    removal, and a dropped `tigr-glimmer` PATH. The failure surfaced ~30 minutes
+>    later as singularity's `FATAL: unused build args: base` — a message naming the
+>    build-arg, not the template. **Verify both templates exist in the new distrib
+>    before the first build.**
+>
+> Unresolved, and worth settling before the image is used for verification:
+> production splits `data_api_url` onto `www.bv-brc.org/api-**internal**` while alpha
+> points both `data_api` and `data_api_internal` at `alpha.bv-brc.org/api`. That
+> collapses a distinction production maintains. Deliberate or not, it is a behavioural
+> difference beyond "point at alpha".
 
 **Phase 2 — the env seam, and the tool that proves it.**
 
