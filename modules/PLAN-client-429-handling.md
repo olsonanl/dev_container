@@ -33,7 +33,7 @@ Current state, measured:
 | **Perl framework** | Better placed: `classify_response` already calls 429 retryable and `retry_after_seconds` already parses both header spellings. But the **300 s budget silently defeats it** — `retry_request:869` stops when `elapsed + delay > max_elapsed`, so a `Retry-After: 600` produces **zero** retries. |
 | **Perl reporting** | `is_cloudflare_block` has no 429 exemption (its narrow twin `is_cloudflare_policy_block:617` does), so a shed user is told *"blocked by Cloudflare … the user agent presented was …"* — the 1010 message, which is actively misleading. `submit_query`'s custom `on_retry` is **silent on a terminal** while the solr path prints. |
 | **Perl CLI** | No HTTP flags at all on any of the 137 scripts. A failure surfaces as a raw `Failed: 429 Too Many Requests` with exit 255. |
-| **Python** | **Not in this plan's scope, and that is now a known hole** (2026-10-22). There is no Python equivalent of `P3ClientUA` — no shared agent, no classification, no retry policy. Separately, `Python-urllib` is **already 1010-blocked on `www.bv-brc.org/api`**, the default endpoint, which `libwww-perl` still passes; `requests` is unblocked today and fails under the agreed allowlist. `wrap_python3.sh` has no `WRAP_VARIABLES` seam, so the Perl env-var fix does not transfer. Scoping this is a prerequisite to claiming "the clients implement the contract". |
+| **Python** | **Not in this plan's scope, and surveyed 2026-10-22 it is the worst of the three.** ~22 HTTP-using modules, **zero** setting a User-Agent, **zero** `bvbrc-*` strings, no shared client, no classification, no retry policy. One 429-aware path exists (`sra_tools.py:44-64`) and it is unbounded and ignores `Retry-After`. Worst of all, **a failed request is widely rendered as an empty result set** — the one outcome the spec singles out as unacceptable. `Python-urllib` is **already 1010-blocked on `www.bv-brc.org/api`**, the default endpoint that `libwww-perl` still passes. `wrap_python3.sh` has no `WRAP_VARIABLES` seam, so the Perl env-var fix does not transfer. See §10. |
 
 ### Re-verified 2026-10-21 — still nothing implemented
 
@@ -762,6 +762,49 @@ Checked tree-wide while here: the other near-misses are already commented out
 tokens rather than auth tokens (`MOTree.pm:84`, `typedoc.pm:1195`). Worth a
 `print.*token` grep as part of §8 Phase 5's literal scan, since the same guard pass can
 cover both.
+
+---
+
+## 10. Python — out of scope here, but it blocks the claim (added 2026-10-22)
+
+This plan covers Perl and Go. A survey of the Python clients found a third
+implementation that no one had looked at, and it is in the worst state of the three.
+**Until it is addressed, "the clients implement the contract" is not a true statement**
+— which matters because that claim is the gate on enabling admission control.
+
+Findings, all verified:
+
+- **No shared client exists.** ~22 modules call the data API or a JSONRPC service
+  directly with `requests` or `urllib.request`. There is no Python `P3ClientUA`: no
+  agent, no `classify_response`, no retry budget, no backoff.
+- **No User-Agent is set anywhere.** Zero `.py` files in the tree set one and zero
+  contain a `bvbrc-*` string. `Python-urllib` is **already blocked** with 403
+  `error code: 1010` on `www.bv-brc.org/api` — the default endpoint, which
+  `libwww-perl` still passes — so some of this is broken today rather than at the
+  allowlist cutover. `requests` is unblocked for now.
+- **One 429-aware path exists and should not be the model.** `sra_tools.py:44-64`:
+  `while True:` with no cap, delay `retry_count + random.uniform(0, 2)` which
+  **ignores `Retry-After`** and can retry in ~0 s, 400 lumped in with 429.
+- **The blocking problem is silent-empty-result**, not the agent. The root is
+  `p3_core/lib/bvbrc_api.py:32-35` `getQueryData`, a **generator** whose
+  `return None` on `not r.ok` raises `StopIteration` rather than returning — the
+  caller's `for` loop simply runs zero times, so a shed request and an empty result
+  are indistinguishable. `compare_systems_lib.py:92` consumes it and writes an empty
+  protein-families report **with a zero exit status**. The pattern repeats in
+  `fqutil_api.py`, `diffexp_api.py`, `codon_trees/lib/patric_api.py` and
+  `run_ha_subtype_numbering_conversion.py:117-121`.
+
+**Sequencing.** Fixing the silent-empty cases is worth doing *independently of 429* and
+should not wait for this plan: they already mistranslate a Cloudflare block or a 503
+into "no data", and the fix (`raise_for_status()`, which `run_treesort.py` and the
+JSONRPC template already use correctly) carries no policy question.
+
+**Leverage.** Two files cover most of it — the **generated JSONRPC client template**,
+whose output is byte-identical across eight modules, and **`p3_core/lib/bvbrc_api.py`**,
+the shared data-API layer behind ComparativeSystems and RNASeq.
+
+**Not a risk despite appearances:** `p3-sra` is a wrapped Python tool but talks only to
+NCBI, so it is outside the 1010 problem. `p3-fqutils` is inside it.
 
 ---
 

@@ -360,6 +360,56 @@ indistinguishable from a bad password.
   `"retryable":false`. `solr_query_raw` dies immediately and is the fast way to
   reproduce a block.
 
+### The Python clients — untouched by all of the above (surveyed 2026-10-22)
+
+Everything in this section so far is Perl and Go. **The Python side is 0% done and
+has no equivalent of `P3ClientUA` at all** — no shared agent, no response
+classification, no retry policy. ~22 Python modules make HTTP calls, nearly all to
+BV-BRC hosts, and a tree-wide grep finds **zero** files setting a `User-Agent` and
+**zero** `bvbrc-*` strings. Combined with the `Python-urllib` block above, this is
+the largest remaining exposure.
+
+- **Two structural facts make it cheaper than the file count suggests.** Eight
+  JSONRPC clients (`Workspace`, `app_service`, `genome_annotation`,
+  `bvbrc_solr_proxy`, `sra_cache_service` ×4 copies, `p3_solr_pipeline`,
+  `homology_service`, `p3_minhash`) are **byte-identical copies of one generated
+  template** whose `_call` builds headers from scratch with only `AUTHORIZATION` —
+  one template fix covers all. And `p3_core/lib/bvbrc_api.py` is the shared data-API
+  layer behind ComparativeSystems and RNASeq, so it is the second high-leverage file.
+- **`p3-sra` is *not* a Cloudflare risk**, despite being a wrapped Python tool:
+  `sra_import/lib/sra_tools.py` talks only to NCBI eutils and ftp-trace. Worth
+  knowing before someone "fixes" it. `p3-fqutils` **is** at risk — it hits
+  `bv-brc.org/api` with `python-requests`.
+- **The severe class is silent-empty-result, not the agent.** A shed or blocked
+  request is widely rendered as "no data" rather than an error, which is the single
+  outcome the 429 spec calls worst. The root is
+  **`p3_core/lib/bvbrc_api.py:32-35` `getQueryData`**: it is a **generator** (it
+  `yield`s at `:37`), so the `return None` on `if not r.ok` does **not** return
+  `None` to the caller — it raises `StopIteration` and the caller's `for` loop runs
+  **zero times**. A 1010, a 429 and "this genome genuinely has no features" are
+  indistinguishable. `compare_systems_lib.py:92` consumes exactly that generator, so
+  a blocked protein-families query writes an **empty report and exits successfully**.
+  The same shape recurs in `fqutil_api.py` (96-104, 229-237, 251-281 — the last with
+  no status check at all, parsing the *error body* as TSV), `diffexp_api.py`,
+  `codon_trees/lib/patric_api.py`, and
+  `bvbrc_ha_subtype_conversion/.../run_ha_subtype_numbering_conversion.py:117-121`.
+  Several `getDataFrame*` helpers log to stderr and then **fall through** to parse
+  the error body, silently dropping whole 20-genome chunks from a dataframe.
+  Correct behaviour does exist and is the model to copy: `run_treesort.py` and the
+  JSONRPC template both call `raise_for_status()`.
+- **Exactly one 429-aware code path exists in the entire Python tree**, and it is
+  not a model: `sra_tools.py:44-64` is `while True:` with **no iteration cap**, a
+  delay of `retry_count + random.uniform(0, 2)` that **ignores `Retry-After`** (so
+  its first retry can be ~0 s, i.e. faster than asked), and it lumps 400 in with
+  429. On any other non-200 it breaks and feeds the error body to `etree.XML`,
+  raising `XMLSyntaxError` instead of reporting the status.
+  `codon_trees/lib/patric_api.py:176-202` sleeps on a fixed unjittered ladder
+  (10/20/…/90 s) and its `num_tries` budget is initialised *outside* the chunk loop,
+  so it is global across all chunks rather than per request.
+- Nothing anywhere uses `urllib3.util.retry.Retry`, `HTTPAdapter(max_retries=)`,
+  `tenacity` or `backoff`; the only `urllib3` references are
+  `disable_warnings(InsecureRequestWarning)`.
+
 ## Testing
 
 ```bash
