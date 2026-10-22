@@ -371,11 +371,24 @@ the largest remaining exposure.
 
 - **Two structural facts make it cheaper than the file count suggests.** Eight
   JSONRPC clients (`Workspace`, `app_service`, `genome_annotation`,
-  `bvbrc_solr_proxy`, `sra_cache_service` ×4 copies, `p3_solr_pipeline`,
-  `homology_service`, `p3_minhash`) are **byte-identical copies of one generated
-  template** whose `_call` builds headers from scratch with only `AUTHORIZATION` —
-  one template fix covers all. And `p3_core/lib/bvbrc_api.py` is the shared data-API
-  layer behind ComparativeSystems and RNASeq, so it is the second high-leverage file.
+  `bvbrc_solr_proxy`, `sra_cache_service`, `p3_solr_pipeline`, `homology_service`,
+  `p3_minhash`) are all generated from **one** template,
+  `typecomp/lib/Bio/KBase/KIDL/python_client.tt`, whose `_call` is their entire HTTP
+  surface and whose `self._headers` (`:122`) carries **only `AUTHORIZATION`** — no
+  agent, no 429 handling (verified: 0 matches for either). Twelve Makefiles run
+  `compile_typespec`, so **editing a generated client is reverted by the next
+  build**. And `p3_core/lib/bvbrc_api.py` is the shared data-API layer behind
+  ComparativeSystems and RNASeq — the second high-leverage file.
+  - **The tracked/untracked split is the same trap as the Perl clients, with a
+    different membership.** Only **two** of the eight are checked in —
+    `Workspace/lib/biop3/Workspace/WorkspaceClient.py` and
+    `sra_cache_service/lib/SRACacheClient.py`; the other six are untracked and
+    regenerate. So the template fix reaches six, and those two need their own
+    change, exactly as `Workspace`/`genome_annotation`/`p3_minhash` did on the Perl
+    side. (Note the Perl tracked set and the Python tracked set are *not* the same
+    modules — do not reason from one to the other.) `p3_compare_regions` is in the
+    codegen list with no checked-in Python client, so it would acquire a conforming
+    one for free.
 - **`p3-sra` is *not* a Cloudflare risk**, despite being a wrapped Python tool:
   `sra_import/lib/sra_tools.py` talks only to NCBI eutils and ftp-trace. Worth
   knowing before someone "fixes" it. `p3-fqutils` **is** at risk — it hits

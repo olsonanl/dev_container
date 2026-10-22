@@ -799,9 +799,29 @@ should not wait for this plan: they already mistranslate a Cloudflare block or a
 into "no data", and the fix (`raise_for_status()`, which `run_treesort.py` and the
 JSONRPC template already use correctly) carries no policy question.
 
-**Leverage.** Two files cover most of it — the **generated JSONRPC client template**,
-whose output is byte-identical across eight modules, and **`p3_core/lib/bvbrc_api.py`**,
-the shared data-API layer behind ComparativeSystems and RNASeq.
+**Leverage, and the order it has to happen in.**
+
+1. **`typecomp/lib/Bio/KBase/KIDL/python_client.tt`** — one template emits all eight
+   Python JSONRPC clients, and its `_call` is their entire HTTP surface, so both the
+   agent (`self._headers`, `:122`, currently `AUTHORIZATION` only) and any 429
+   handling belong there. Twelve Makefiles run `compile_typespec`, so **a patch to a
+   generated client is reverted by the next build** — the template must go first.
+   This is the same two-sided fix the Perl templates needed, and it has the same
+   catch: **two of the eight are tracked** (`Workspace`'s `WorkspaceClient.py` and
+   `sra_cache_service`'s `SRACacheClient.py`) and need their own edit on top of the
+   template; the other six regenerate. The tracked *Python* set is not the same as
+   the tracked *Perl* set, so do not reason across from one.
+2. **`p3_core/lib/bvbrc_api.py`** — the agent plus the silent-empty cluster; shared
+   by ComparativeSystems and RNASeq.
+3. **`p3_fqutils/lib/{fqutil_api,fastq_utils}.py`** — the user-facing `p3-fqutils`.
+4. The standalone service scripts (`codon_trees/lib/patric_api.py`,
+   `diffexp_api.py`, `run_ha_subtype_numbering_conversion.py`, the two
+   `expression_transform*.py`, `run_rnaseq.py`).
+
+Ruled out by the survey, so nobody re-walks them: the server-side `*Impl.py` files
+make no outbound HTTP calls (the hundreds of `.bak-*` copies beside them are editor
+backups), the Snakemake files contain no HTTP, and `CEPI-PPI/conda/` is a vendored
+environment rather than project code.
 
 **Not a risk despite appearances:** `p3-sra` is a wrapped Python tool but talks only to
 NCBI, so it is outside the 1010 problem. `p3-fqutils` is inside it.
