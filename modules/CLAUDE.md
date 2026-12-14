@@ -995,17 +995,23 @@ wrapped `minhash-search`, which shells out to `mash dist`. Build scripts in
 `minhash-build-viral-sketches.pl`, and the two `minhash-create-combined-*.pl`
 paste stages.
 
-> **Everything below describes branch `feature/api-driven-sketch-build`
-> (`2e24c58`), which is pushed but *not merged to master* — and is not what is
-> checked out.** The working tree sits on `feature/sra-distance-endpoint`
-> (`36b5eb0`, branched off master), where **none** of it exists: that builder
-> has no `mash sketch -I`, still `readdir`s the downloads tree, has none of the
-> `--fetch-dir`/`--genomes-from`/`--missing-list` options, neither combined
-> script has `paste_files()`, and `minhash-search.pl` still has the single
-> `m,genomes/((\d+)\.(\d+)),` that drops unparseable ids silently. So a `grep`
-> of the checked-out files will contradict every "it now …" below. Check out
-> the branch, or read it with `git show feature/api-driven-sketch-build:<path>`.
-> Line numbers cited here are master's unless stated.
+> **The sketch-build work below is now MERGED into `BV-BRC/p3_minhash` master
+> (`2220db3`, re-checked 2026-12-08)** — the `feature/api-driven-sketch-build`
+> branch (`2e24c58`: API-driven builder, `mash sketch -I`, `paste_files()`
+> chunking, all-Partial-family skip) landed via PR #12, and the separate
+> `feature/sra-distance-endpoint` branch (`36b5eb0`: the
+> `compute_genome_distance_for_sra[2]` service endpoint) landed via PR #11. Master
+> also carries the `bvbrc-*` user-agent fix on the tracked generated client (PR
+> #13, `529f649`). So every "it now …" below is simply true on master.
+> **Caveat — the working tree is still parked on `feature/sra-distance-endpoint`
+> (`36b5eb0`), a *sibling* of the build branch that does NOT contain the build
+> changes** (no `mash sketch -I`, still `readdir`s the downloads tree, no
+> `--fetch-dir`/`paste_files()`, and `minhash-search.pl` keeps the single
+> `m,genomes/((\d+)\.(\d+)),`). It is also 8 commits behind master. So a `grep`
+> of the *checked-out* files still contradicts the build notes below — read them
+> against master (`git show bvbrc/master:<path>`) or just rebuild from master;
+> nothing on the parked branch is unmerged work to preserve. Line numbers cited
+> here are master's unless stated.
 
 - **Production data lives on `lime` at `/minhash-data`, not where `deploy.cfg`
   says.** The checked-in `deploy.cfg` still points at `/scratch/olson/sketches`
@@ -1333,28 +1339,44 @@ gh run list --repo BV-BRC/BV-BRC-Go-SDK --workflow release.yml --limit 3
 ```
 
 - **Tag BV-BRC, not the fork** (changed 2026-08-18; the fork's workflow is
-  disabled — see the intro above). Newest release is **v2.0.18**
-  (2026-10-22, `f418c96` — the `p3-get-feature-subsystems` core fix plus the
-  Apptainer runner pin); next is **v2.0.19**. Before it: v2.0.17 (2026-10-20,
+  disabled — see the intro above). Newest release is **v2.0.19**
+  (2026-12-14, `d57eb22` — `P3_API_URL` as the default endpoint plus Phase 1
+  resumable bulk dumps); next is **v2.0.20**. Before it: v2.0.18 (2026-10-22,
+  `f418c96` — the `p3-get-feature-subsystems` core fix plus the Apptainer
+  runner pin), v2.0.17 (2026-10-20,
   `8c63aca` — the `/v2` module rename plus the two `sra_cache_service`
   prerequisites; **the first release installable with `go get`/`go install`**),
   v2.0.16 (2026-09-02), v2.0.15 (2026-08-19, `0e377f3`, the `rast-*` port —
   first release with all 138 tools), v2.0.14 (2026-08-18,
   `--version`/`--debug-http`) and v2.0.13 (2026-08-13, the last one cut from
   the fork).
-  **v2.0.18 is the first all-green run since v2.0.16** — 8/8 jobs `success`,
-  **16 assets** (the `.sif`s are back, see the Apptainer entry below), promoted
-  out of prerelease by hand, conda published 2.0.18 for all four platforms, and
-  a shipped binary verified reporting `bvbrc-cli-go/2.0.18` with 101 `p3-*` +
-  37 `rast-*`. By contrast **v2.0.17 shipped 13 assets, not 16.**
+  **v2.0.19 is green, but only on attempt 3** — see the two failure modes
+  below. Verified on the published artifact: **16 assets**, sha256 matches the
+  release manifest, 138 tools, linker stamp
+  `-X …/BV-BRC-Go-SDK/v2/version.Version=2.0.19`, binary reporting
+  `bvbrc-cli-go/2.0.19`, conda serving 2.0.19 on all four subdirs, and
+  `proxy.golang.org` resolving `v2.0.19.info` → 200. By contrast **v2.0.17
+  shipped 13 assets, not 16.**
   **Check `gh release list` rather than this line** — it has been stale twice.
-- **The run's overall conclusion is `failure` even when the release is fine.**
-  v2.0.17 finished `conclusion: failure` purely because the three Apptainer
-  jobs failed; the other five job instances succeeded and the release,
-  archives, installers, `.deb`/`.rpm` and conda package were all good. So
-  **`gh run list` showing a red ✗ is not evidence the release is broken** —
-  check which jobs failed before concluding anything. (v2.0.18 is green
-  throughout, so the next red run is a real signal again.)
+- **The run's overall conclusion is `failure` even when the release is fine —
+  but sometimes it means nothing shipped at all. The discriminator is whether
+  the `release` job ran.**
+  - **`release` succeeded, a later job failed → the release is good.**
+    v2.0.17 (Apptainer) and v2.0.19 attempt 2 (conda token) both looked like
+    this: archives, installers, `.deb`/`.rpm` and the GitHub Release were all
+    fine. Fix the cause, rerun the failed jobs against the same tag.
+  - **`release` *skipped* → nothing was published and the tag is untouched.**
+    v2.0.19 attempt 1: `build-macos` sat **15 minutes with zero steps
+    executed** and was cancelled, so `release`, `conda-publish` and all three
+    Apptainer jobs skipped. **Zero steps plus no job log (`BlobNotFound`)
+    means the job never got a runner** — transient GitHub capacity for
+    `macos-latest`, nothing to do with the tag or the tree (Linux and Windows
+    started within 3 seconds and built the same commit). A rerun got a runner
+    instantly.
+  - That second case is the one where **the tag is safe to reuse**: confirm
+    with `gh release view <tag>` → "release not found" and conda still on the
+    previous version, then rerun rather than burning a number. The
+    "burn the number" rule applies only once artifacts are public.
 - **Verify `main` actually has the work before tagging — "merged" can be a
   lie with stacked PRs.** A stack of PRs each based on the previous branch
   relies on GitHub retargeting each one to `main` as its base merges. If the
@@ -1381,12 +1403,20 @@ gh run list --repo BV-BRC/BV-BRC-Go-SDK --workflow release.yml --limit 3
   `bvbrc-cli-go/2.0.15`. Worth repeating the artifact count check on any release
   that adds a command family — it is the only thing that catches a packaging
   glob that silently dropped one.
-- **`gh run view --json jobs` is not supported by the `gh` on this
-  workstation** (`Unknown JSON field: "jobs"`). Use
-  `gh api repos/BV-BRC/BV-BRC-Go-SDK/actions/runs/<id>/jobs --jq '.jobs[] | …'`
-  for per-job status. A poll loop built on the unsupported form fails every
-  cycle and, if its errors are swallowed, looks exactly like "nothing has
-  happened yet".
+- **Several `gh` subcommands are unsupported by the `gh` on this workstation**
+  and each has an `gh api` equivalent that works. A poll loop built on an
+  unsupported form fails every cycle and, if its errors are swallowed, looks
+  exactly like "nothing has happened yet".
+
+  | unsupported | symptom | use instead |
+  |---|---|---|
+  | `gh run view --json jobs` | `Unknown JSON field: "jobs"` | `gh api …/actions/runs/<id>/jobs --jq '.jobs[] \| …'` |
+  | `gh run rerun --failed` | prints usage, exits 0 | `gh api -X POST …/actions/runs/<id>/rerun-failed-jobs` |
+  | `gh release download --clobber` | prints usage, downloads nothing | omit the flag |
+  | `gh release edit` | exits 0, silently no-ops | `gh api -X PATCH …/releases/<id>` |
+
+  `rerun-failed-jobs` keeps the successful jobs' results and increments the
+  run's attempt counter; only the failed ones re-execute.
 - **The trigger is the tag push, not the release object** — there is no
   `on: release:`. A **draft** release creates no tag, so it fires nothing; and
   wrapping a release around an already-pushed tag fires nothing either. The
@@ -1409,21 +1439,28 @@ gh run list --repo BV-BRC/BV-BRC-Go-SDK --workflow release.yml --limit 3
   recipe's `source: url:` both read (they 404 against a draft). **A prerelease
   does serve downloads**, so conda and the archives work either way — what it
   costs you is the **`Latest` label**, which stays on the previous version.
-  - **Expect to flip it by hand — this is now confirmed twice.** v2.0.17
-    (2026-10-20) and v2.0.18 (2026-10-22) both came out `isPrerelease: true,
-    isDraft: false`, i.e. `--prerelease` does exactly what it says, and
-    `gh release list` left the *previous* version labelled `Latest` until each
-    was promoted. Treat the flip as a required step of every release, not an
-    occasional one. This corrects an earlier note that generalised from
-    v2.0.13, which came out `isPrerelease: false`: **v2.0.13 was the anomaly.**
-  - **`gh release edit` silently does nothing on this workstation** — same
-    failure as `gh pr edit`. It exits 0, prints a bare `view`, and leaves the
-    flag untouched. Promote through the API instead, and *verify*:
+  - **Expect to flip it by hand — now confirmed three times.** v2.0.17
+    (2026-10-20), v2.0.18 (2026-10-22) and v2.0.19 (2026-12-14) all came out
+    `isPrerelease: true, isDraft: false`, i.e. `--prerelease` does exactly what
+    it says, and `gh release list` left the *previous* version labelled
+    `Latest` until each was promoted. Treat the flip as a required step of
+    every release, not an occasional one. This corrects an earlier note that
+    generalised from v2.0.13, which came out `isPrerelease: false`:
+    **v2.0.13 was the anomaly.**
+  - **Promoting takes two PATCHes, not one — `make_latest` is tracked
+    separately from `prerelease`** (learned on v2.0.19). After clearing
+    `prerelease` alone the release object read
+    `isDraft=false isPrerelease=false` while `releases/latest` still returned
+    **v2.0.18**. So the release *looks* promoted and the `Latest` badge has
+    not moved. **Verify against `releases/latest`, not the release object.**
     ```bash
-    RID=$(gh api repos/BV-BRC/BV-BRC-Go-SDK/releases/tags/v2.0.17 --jq .id)
+    RID=$(gh api repos/BV-BRC/BV-BRC-Go-SDK/releases/tags/v2.0.19 --jq .id)
     gh api -X PATCH repos/BV-BRC/BV-BRC-Go-SDK/releases/$RID -F prerelease=false
-    gh release view v2.0.17 --json isDraft,isPrerelease   # settles it
+    gh api -X PATCH repos/BV-BRC/BV-BRC-Go-SDK/releases/$RID -f make_latest=true
+    gh api repos/BV-BRC/BV-BRC-Go-SDK/releases/latest --jq .tag_name   # settles it
     ```
+    (`gh release edit` would be the obvious tool and silently does nothing
+    here — see the unsupported-`gh` table above.)
 - **Gotcha — this workstation's SSH to GitHub is broken** (`Permission denied
   (publickey)`, no `ssh-askpass`). Push with the explicit HTTPS URL as above so
   `gh`'s credential helper supplies the token; `git push origin v…` over SSH
@@ -1450,8 +1487,35 @@ not from source, and uploads them as `bvbrc-cli`.
 - **`ANACONDA_API_TOKEN`** needs both `api:write` **and** `api:read`; a
   write-only token fails the upload late, after everything else has succeeded.
   `conda-publish` is last and `needs: release`, so such a failure leaves the
-  GitHub release, archives and `.sif`s intact — fix the secret and
-  `gh run rerun --job <conda-job-id>` rather than retagging.
+  GitHub release, archives and `.sif`s intact — fix the secret and rerun the
+  failed job rather than retagging.
+  - **Every credential failure here costs a full ~29-minute rebuild to
+    rediscover**, because the job builds all four platform packages serially
+    *before* it authenticates. Measured on v2.0.19: steps 7-10 (linux-64,
+    linux-aarch64, osx-64, osx-arm64) all `success`, step 11 *Upload to
+    anaconda.org/bv-brc* `failure`. That step pattern — everything green but
+    the last — is the signature of a token problem rather than a build one.
+  - **Tokens expire; the anaconda.org default lifetime is one year.** An
+    expired or revoked one reports
+    `Unauthorized: ('Authorization token is no longer valid', 401)`, which is
+    distinguishable from a scope problem. **On 2026-12-14 anaconda.org revoked
+    all API tokens over a security concern** and this is exactly how v2.0.19
+    failed; the secret had been set 2026-08-17 and never rotated.
+  - **Minting a replacement:** anaconda.org → profile menu (upper right) →
+    **Settings** → **Access** → *Create access token*; name it, choose
+    `strong (longer token)`, tick **"Allow read access to the API site"** and
+    **"Allow write access to the API site"** (= `api:read` + `api:write`), set
+    an expiry. `conda` / `conda:download` are **not** needed — those govern
+    private-package downloads and `bvbrc-cli` is public. Sign in as an
+    identity with upload rights to the **`bv-brc` org**; the upload runs
+    `--user bv-brc`, so correct scopes on an outside account still fail.
+  - **Updating the secret:** GitHub → repo → Settings → Secrets and variables
+    → Actions (`https://github.com/BV-BRC/BV-BRC-Go-SDK/settings/secrets/actions`),
+    or `gh secret set ANACONDA_API_TOKEN --repo BV-BRC/BV-BRC-Go-SDK` (prompts,
+    so the value stays out of shell history). There is **one** repo secret and
+    **no org secrets**, so nothing can shadow it. Confirm a rotation took with
+    `gh api repos/BV-BRC/BV-BRC-Go-SDK/actions/secrets` — the value is never
+    readable but `updated_at` changes.
 - **Never publish the same version twice** — the upload is `--force`, so the
   second run silently overwrites the first's package. This is why the fork's
   workflow is disabled, and why a botched release is fixed by burning the
@@ -1543,7 +1607,10 @@ GitHub Release; Apptainer is installed via `eWaterCycle/setup-apptainer`.
   2026-09-02 and failed on 2026-10-20. That job is now
   `runs-on: ubuntu-24.04` (PR
   https://github.com/BV-BRC/BV-BRC-Go-SDK/pull/20); all three SIFs built
-  cleanly in v2.0.18.
+  cleanly in v2.0.18 and again in v2.0.19, so the pin is holding.
+  **Note the runner-image risk is not specific to this job** — v2.0.19's
+  `build-macos` was cancelled after 15 minutes without ever getting a
+  `macos-latest` runner. Three of the six jobs still run on `*-latest`.
 - **A rerun of an old run cannot pick such a fix up** — the workflow is read
   from the **tagged commit**, so a workflow fix only takes effect for the
   *next* tag. v2.0.17's missing SIFs were therefore unrecoverable by rerun;
